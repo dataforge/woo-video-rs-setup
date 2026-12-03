@@ -1,0 +1,482 @@
+<?php
+
+if ( ! defined( 'ABSPATH' ) ) {
+	exit;
+}
+
+/**
+ * Creates a show: one RepairShopr item per format, then a draft variable product
+ * whose variations carry the RS item numbers as SKU and `_rs_product_id`, the way
+ * Woo RS Product Sync links them.
+ */
+class WVRS_Creator {
+
+	const PENDING_OPTION = 'wvrs_pending_rs_names';
+	const RUN_LOCK       = 'wvrs_run_lock';
+	const HISTORY_OPTION = 'wvrs_history';
+	const ATTRIBUTE      = 'Format';
+
+	public static function init() {
+		// While a show is being set up, stop Woo RS Product Sync creating its own
+		// product for an RS item before this plugin links it (an RS webhook can
+		// arrive within seconds of the item being created).
+		add_filter( 'woo_rs_product_sync_skip_create', array( __CLASS__, 'skip_sync_create' ), 10, 2 );
+	}
+
+	public static function skip_sync_create( $skip, $rs_product ) {
+		if ( $skip || empty( $rs_product['name'] ) ) {
+			return $skip;
+		}
+		$pending = self::get_pending();
+		return isset( $pending[ self::name_key( $rs_product['name'] ) ] );
+	}
+
+	private static function name_key( $name ) {
+		return strtolower( trim( (string) $name ) );
+	}
+
+	/** @return array name key => expiry timestamp (expired entries dropped). */
+	private static function get_pending() {
+		wp_cache_delete( self::PENDING_OPTION, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+		$pending = get_option( self::PENDING_OPTION, array() );
+		$pending = is_array( $pending ) ? $pending : array();
+		$now     = time();
+		return array_filter(
+			$pending,
+			static function ( $expires ) use ( $now ) {
+				return (int) $expires > $now;
+			}
+		);
+	}
+
+	private static function set_pending( $names, $ttl ) {
+		$pending = self::get_pending();
+		foreach ( $names as $name ) {
+			if ( $ttl > 0 ) {
+				$pending[ self::name_key( $name ) ] = time() + $ttl;
+			} else {
+				unset( $pending[ self::name_key( $name ) ] );
+			}
+		}
+		update_option( self::PENDING_OPTION, $pending, false );
+	}
+
+	/** Fill a description template; a [bracketed part] is dropped if any {field} in it is empty. */
+	public static function render_template( $template, $fields ) {
+		$fill = static function ( $text ) use ( $fields ) {
+			return preg_replace_callback(
+				'/\{(\w+)\}/',
+				static function ( $m ) use ( $fields ) {
+					return isset( $fields[ $m[1] ] ) ? (string) $fields[ $m[1] ] : '';
+				},
+				$text
+			);
+		};
+		$text = preg_replace_callback(
+			'/\[([^\[\]]*)\]/',
+			static function ( $m ) use ( $fields, $fill ) {
+				preg_match_all( '/\{(\w+)\}/', $m[1], $keys );
+				foreach ( $keys[1] as $key ) {
+					if ( ! isset( $fields[ $key ] ) || '' === trim( (string) $fields[ $key ] ) ) {
+						return '';
+					}
+				}
+				return $fill( $m[1] );
+			},
+			(string) $template
+		);
+		return trim( $fill( $text ) );
+	}
+
+	/** 'Y-m-d' → 'June 27, 2026' ('' when not a valid date). */
+	public static function format_date( $ymd ) {
+		$date = DateTime::createFromFormat( '!Y-m-d', (string) $ymd, wp_timezone() );
+		return ( $date && $date->format( 'Y-m-d' ) === $ymd ) ? wp_date( 'F j, Y', $date->getTimestamp() ) : '';
+	}
+
+	/**
+	 * Set up a show.
+	 *
+	 * @param array $in show, year, group_id, new_group, date (Y-m-d), venue,
+	 *                  description, formats (label => price, for the formats to
+	 *                  create), campaign (bool), goal_quantity, campaign_end (Y-m-d).
+	 * @return array ok (bool), errors (string[]), notes (string[]), product_id, items[].
+	 */
+	public static function run( $in ) {
+		$result   = array( 'ok' => false, 'errors' => array(), 'notes' => array(), 'product_id' => 0, 'items' => array() );
+		$settings = WVRS_Settings::get();
+
+		$show = sanitize_text_field( isset( $in['show'] ) ? $in['show'] : '' );
+		$year = sanitize_text_field( isset( $in['year'] ) ? $in['year'] : '' );
+		if ( '' === $show ) {
+			$result['errors'][] = __( 'Enter the show name.', 'woo-video-rs-setup' );
+		}
+		if ( ! preg_match( '/^\d{4}$/', $year ) ) {
+			$result['errors'][] = __( 'Enter the year as four digits.', 'woo-video-rs-setup' );
+		}
+		$name = $show . ' - ' . $year;
+
+		$formats = array();
+		foreach ( $settings['formats'] as $f ) {
+			if ( isset( $in['formats'][ $f['label'] ] ) ) {
+				$f['price'] = WVRS_Settings::decimal( $in['formats'][ $f['label'] ] );
+				$formats[]  = $f;
+			}
+		}
+		if ( ! $formats ) {
+			$result['errors'][] = __( 'Pick at least one format.', 'woo-video-rs-setup' );
+		}
+		$date = sanitize_text_field( isset( $in['date'] ) ? $in['date'] : '' );
+		if ( '' !== $date && '' === self::format_date( $date ) ) {
+			$result['errors'][] = __( 'The performance date is not a valid date.', 'woo-video-rs-setup' );
+		}
+		$campaign_end = sanitize_text_field( isset( $in['campaign_end'] ) ? $in['campaign_end'] : '' );
+		if ( ! empty( $in['campaign'] ) && '' !== $campaign_end && '' === self::format_date( $campaign_end ) ) {
+			$result['errors'][] = __( 'The campaign end date is not a valid date.', 'woo-video-rs-setup' );
+		}
+		if ( $result['errors'] ) {
+			return $result;
+		}
+
+		$existing = wc_get_product_id_by_sku( $name );
+		if ( $existing ) {
+			/* translators: 1: SKU, 2: product ID */
+			$result['errors'][] = sprintf( __( 'A WooCommerce product with SKU "%1$s" already exists (#%2$d).', 'woo-video-rs-setup' ), $name, $existing );
+			$result['product_id'] = (int) $existing;
+			return $result;
+		}
+
+		$rs_names = array();
+		foreach ( $formats as $f ) {
+			$rs_names[ $f['label'] ] = $name . ' - ' . $f['rs_suffix'];
+		}
+		if ( count( array_unique( array_map( array( __CLASS__, 'name_key' ), $rs_names ) ) ) !== count( $rs_names ) ) {
+			$result['errors'][] = __( 'Two formats would get the same RepairShopr item name. Give each a different item suffix in Video Show Settings.', 'woo-video-rs-setup' );
+			return $result;
+		}
+
+		// One setup at a time on this site (also stops a double-clicked submit).
+		$lock = self::acquire_lock();
+		if ( ! $lock ) {
+			$result['errors'][] = __( 'Another show is being set up right now. Try again in a minute.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 600 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- up to 2 API calls (30s timeout) per format.
+		}
+
+		$group = self::resolve_group( $in, $settings );
+		if ( is_wp_error( $group ) ) {
+			self::release_lock( $lock );
+			$result['errors'][] = $group->get_error_message();
+			return $result;
+		}
+		$new_group = self::$created_group;
+
+		// Kept for an hour if setup fails part way, so a retry can reuse the RS
+		// items before the sync makes products of its own for them.
+		self::set_pending( $rs_names, HOUR_IN_SECONDS );
+		$done = false;
+
+		try {
+			$items = array();
+			foreach ( $formats as $f ) {
+				$item = self::get_or_create_rs_item( $rs_names[ $f['label'] ], $f, $settings );
+				if ( is_wp_error( $item ) ) {
+					/* translators: 1: format, 2: error message */
+					$result['errors'][] = sprintf( __( '%1$s: %2$s', 'woo-video-rs-setup' ), $f['label'], $item->get_error_message() );
+					break;
+				}
+				$items[] = array_merge( $item, array( 'format' => $f ) );
+				$result['items'][] = array( 'label' => $f['label'], 'rs_id' => $item['id'], 'rs_name' => $rs_names[ $f['label'] ], 'reused' => $item['reused'], 'variation_id' => 0 );
+			}
+			if ( $result['errors'] ) {
+				if ( $items ) {
+					$result['notes'][] = __( 'The RepairShopr items listed below were made before the error. Submit the form again within an hour and they will be reused instead of duplicated.', 'woo-video-rs-setup' );
+				}
+				return $result;
+			}
+
+			$description = isset( $in['description'] ) ? wp_kses_post( trim( (string) $in['description'] ) ) : '';
+			if ( '' === $description ) {
+				$description = self::render_template(
+					$settings['description_template'],
+					array(
+						'show'  => $name,
+						'group' => $group ? $group->name : '',
+						'date'  => self::format_date( $date ),
+						'venue' => sanitize_text_field( isset( $in['venue'] ) ? $in['venue'] : '' ),
+					)
+				);
+			}
+
+			$built = self::build_product( $name, $description, $group, $items, $settings, $in, $campaign_end );
+			if ( is_wp_error( $built ) ) {
+				$result['errors'][] = $built->get_error_message();
+				$result['notes'][]  = __( 'Nothing was left in WooCommerce. The RepairShopr items below will be reused if you submit the form again within an hour.', 'woo-video-rs-setup' );
+				return $result;
+			}
+
+			$result['product_id'] = $built['product_id'];
+			foreach ( $result['items'] as $i => $item ) {
+				$result['items'][ $i ]['variation_id'] = $built['variations'][ $item['label'] ];
+			}
+			$result['ok'] = true;
+			$done         = true;
+			self::add_history( $name, $built['product_id'] );
+		} finally {
+			if ( $done ) {
+				// A short grace period covers a webhook that started before the
+				// variations were saved and checks the hold-off just after.
+				self::set_pending( $rs_names, 2 * MINUTE_IN_SECONDS );
+			} elseif ( $new_group ) {
+				// A group category made for this show is removed again if unused.
+				$term = get_term( $new_group, 'product_cat' );
+				if ( $term && ! is_wp_error( $term ) && 0 === (int) $term->count ) {
+					wp_delete_term( $new_group, 'product_cat' );
+				}
+			}
+			self::release_lock( $lock );
+		}
+		return $result;
+	}
+
+	/** Term ID of a group category resolve_group() created in this run (0 if none). */
+	private static $created_group = 0;
+
+	/** @return string|false Lock token. A lock older than 10 minutes is taken over atomically. */
+	private static function acquire_lock() {
+		global $wpdb;
+		$token = time() . ':' . wp_generate_password( 12, false );
+		// INSERT IGNORE, not add_option(): add_option() upserts, so two requests
+		// at the same instant could both think they got the lock.
+		$insert = "INSERT IGNORE INTO {$wpdb->options} ( option_name, option_value, autoload ) VALUES ( %s, %s, 'off' )";
+		if ( 1 === (int) $wpdb->query( $wpdb->prepare( $insert, self::RUN_LOCK, $token ) ) ) {
+			wp_cache_delete( 'notoptions', 'options' );
+			return $token;
+		}
+		$old = $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::RUN_LOCK ) );
+		if ( null === $old ) {
+			return 1 === (int) $wpdb->query( $wpdb->prepare( $insert, self::RUN_LOCK, $token ) ) ? $token : false;
+		}
+		if ( (int) $old > time() - 10 * MINUTE_IN_SECONDS ) {
+			return false;
+		}
+		$taken = $wpdb->update( $wpdb->options, array( 'option_value' => $token ), array( 'option_name' => self::RUN_LOCK, 'option_value' => $old ) );
+		wp_cache_delete( self::RUN_LOCK, 'options' );
+		return 1 === $taken ? $token : false;
+	}
+
+	/** Release the lock only if this run still holds it. */
+	private static function release_lock( $token ) {
+		global $wpdb;
+		$wpdb->delete( $wpdb->options, array( 'option_name' => self::RUN_LOCK, 'option_value' => $token ) );
+		wp_cache_delete( self::RUN_LOCK, 'options' );
+		wp_cache_delete( 'notoptions', 'options' );
+	}
+
+	/** @return WP_Term|null|WP_Error */
+	private static function resolve_group( $in, $settings ) {
+		self::$created_group = 0;
+		$new = sanitize_text_field( isset( $in['new_group'] ) ? $in['new_group'] : '' );
+		if ( '' !== $new ) {
+			$parent = (int) $settings['group_parent_id'];
+			$found  = term_exists( $new, 'product_cat', $parent );
+			if ( ! $found ) {
+				$found = wp_insert_term( $new, 'product_cat', array( 'parent' => $parent ) );
+				if ( is_wp_error( $found ) ) {
+					return $found;
+				}
+				self::$created_group = (int) $found['term_id'];
+			}
+			return get_term( (int) $found['term_id'], 'product_cat' );
+		}
+		$id = absint( isset( $in['group_id'] ) ? $in['group_id'] : 0 );
+		if ( ! $id ) {
+			return null;
+		}
+		$term = get_term( $id, 'product_cat' );
+		return ( $term && ! is_wp_error( $term ) ) ? $term : new WP_Error( 'wvrs_group', __( 'The chosen group category no longer exists.', 'woo-video-rs-setup' ) );
+	}
+
+	/** @return array|WP_Error id, reused. */
+	private static function get_or_create_rs_item( $rs_name, $format, $settings ) {
+		$found = WVRS_RS_Client::find_by_name( $rs_name );
+		if ( is_wp_error( $found ) ) {
+			return $found;
+		}
+		if ( count( $found ) > 1 ) {
+			/* translators: %s: item name */
+			return new WP_Error( 'wvrs_duplicate', sprintf( __( 'RepairShopr has more than one item named "%s". Disable or rename the extra one first.', 'woo-video-rs-setup' ), $rs_name ) );
+		}
+		if ( $found ) {
+			$rs_id  = (int) $found[0]['id'];
+			$linked = self::find_linked_product( $rs_id );
+			if ( $linked ) {
+				/* translators: 1: item name, 2: item number, 3: product ID */
+				return new WP_Error( 'wvrs_linked', sprintf( __( 'RepairShopr already has "%1$s" (#%2$d), and WooCommerce product #%3$d already uses it. Delete that product first, or set this show up by hand.', 'woo-video-rs-setup' ), $rs_name, $rs_id, $linked ) );
+			}
+			// RepairShopr is the source of truth for an existing item's price and stock.
+			return array(
+				'id'       => $rs_id,
+				'reused'   => true,
+				'price'    => isset( $found[0]['price_retail'] ) && is_numeric( $found[0]['price_retail'] ) ? WVRS_Settings::decimal( $found[0]['price_retail'] ) : null,
+				'quantity' => isset( $found[0]['quantity'] ) && is_numeric( $found[0]['quantity'] ) ? (int) $found[0]['quantity'] : null,
+			);
+		}
+
+		$created = WVRS_RS_Client::create_product(
+			array(
+				'name'             => $rs_name,
+				'description'      => $rs_name,
+				'price_retail'     => (float) $format['price'],
+				'price_cost'       => (float) $format['cost'],
+				'price_wholesale'  => 0,
+				'maintain_stock'   => true,
+				'quantity'         => (int) $format['stock'],
+				'taxable'          => true,
+				'disabled'         => false,
+				'product_category' => $settings['rs_category'],
+				'condition'        => '',
+			)
+		);
+		if ( is_wp_error( $created ) ) {
+			return $created;
+		}
+		return array( 'id' => (int) $created['id'], 'reused' => false );
+	}
+
+	/** A product (not in the trash) linked to, or using the SKU of, an RS item. */
+	private static function find_linked_product( $rs_id ) {
+		global $wpdb;
+		$id = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT pm.post_id FROM {$wpdb->postmeta} pm
+				 INNER JOIN {$wpdb->posts} p ON p.ID = pm.post_id
+				 WHERE ( ( pm.meta_key = '_rs_product_id' AND pm.meta_value = %s ) OR ( pm.meta_key = '_sku' AND pm.meta_value = %s ) )
+				   AND p.post_type IN ( 'product', 'product_variation' )
+				   AND p.post_status NOT IN ( 'trash', 'auto-draft' )
+				 LIMIT 1",
+				(string) $rs_id,
+				(string) $rs_id
+			)
+		);
+		return $id;
+	}
+
+	/** @return array|WP_Error product_id, variations (label => id). On error nothing is left behind. */
+	private static function build_product( $name, $description, $group, $items, $settings, $in, $campaign_end ) {
+		$created = array();
+		try {
+			$wcpr = defined( 'WCPR_VERSION' );
+			$wgdp = defined( 'WGDP_VERSION' );
+
+			$product = new WC_Product_Variable();
+			$product->set_name( $name );
+			$product->set_status( 'draft' );
+			$product->set_sku( $name );
+			$product->set_description( $description );
+			$product->set_tax_status( 'taxable' );
+			$cats = array_map( 'intval', (array) $settings['wc_category_ids'] );
+			if ( $group ) {
+				$cats[] = (int) $group->term_id;
+			}
+			$product->set_category_ids( array_values( array_unique( array_filter( $cats ) ) ) );
+			if ( $settings['shipping_class_id'] ) {
+				$product->set_shipping_class_id( (int) $settings['shipping_class_id'] );
+			}
+
+			$labels = wp_list_pluck( wp_list_pluck( $items, 'format' ), 'label' );
+			$attr   = new WC_Product_Attribute();
+			$attr->set_id( 0 );
+			$attr->set_name( self::ATTRIBUTE );
+			$attr->set_options( $labels );
+			$attr->set_position( 0 );
+			$attr->set_visible( true );
+			$attr->set_variation( true );
+			$product->set_attributes( array( $attr ) );
+			$key = sanitize_title( self::ATTRIBUTE );
+			if ( in_array( $settings['default_format'], $labels, true ) ) {
+				$product->set_default_attributes( array( $key => $settings['default_format'] ) );
+			}
+
+			if ( $wcpr && ! empty( $in['campaign'] ) ) {
+				$c = $settings['campaign'];
+				$goal = isset( $in['goal_quantity'] ) && '' !== $in['goal_quantity'] ? max( 0, (int) $in['goal_quantity'] ) : (int) $c['goal_quantity'];
+				$product->update_meta_data( '_wcpr_enabled', 'yes' );
+				$product->update_meta_data( '_wcpr_campaign_name', $name );
+				$product->update_meta_data( '_wcpr_goal_type', 'quantity' );
+				$product->update_meta_data( '_wcpr_goal_quantity', $goal );
+				$product->update_meta_data( '_wcpr_goal_unit_label', $c['unit_label'] );
+				$product->update_meta_data( '_wcpr_charge_mode', 'save_charge_later' );
+				$product->update_meta_data( '_wcpr_deposit_type', 'none' );
+				$product->update_meta_data( '_wcpr_charge_trigger', $c['charge_trigger'] );
+				$product->update_meta_data( '_wcpr_deadline_behavior', $c['deadline_behavior'] );
+				$product->update_meta_data( '_wcpr_retry_enabled', $c['retry'] ? 'yes' : 'no' );
+				$product->update_meta_data( '_wcpr_progress_alerts', $c['progress_alerts'] );
+				if ( '' !== $campaign_end ) {
+					$end = DateTime::createFromFormat( '!Y-m-d H:i:s', $campaign_end . ' 23:59:59', wp_timezone() );
+					$product->update_meta_data( '_wcpr_campaign_end', $end->getTimestamp() );
+				}
+			}
+
+			$product_id = $product->save();
+			if ( ! $product_id ) {
+				throw new Exception( __( 'WooCommerce could not save the product.', 'woo-video-rs-setup' ) );
+			}
+			$created[] = $product_id;
+
+			$variations = array();
+			foreach ( $items as $i => $item ) {
+				$f = $item['format'];
+				$v = new WC_Product_Variation();
+				$v->set_parent_id( $product_id );
+				$v->set_attributes( array( $key => $f['label'] ) );
+				$v->set_status( 'publish' );
+				$v->set_menu_order( $i );
+				$v->set_sku( (string) $item['id'] );
+				$v->set_regular_price( isset( $item['price'] ) ? $item['price'] : $f['price'] );
+				$v->set_manage_stock( true );
+				$v->set_stock_quantity( isset( $item['quantity'] ) ? $item['quantity'] : (int) $f['stock'] );
+				$v->set_backorders( 'notify' );
+				$v->update_meta_data( '_rs_product_id', (string) $item['id'] );
+				if ( $wcpr ) {
+					$v->update_meta_data( '_wcpr_counts_toward_goal', $f['counts'] ? 'yes' : 'no' );
+				}
+				if ( $wgdp ) {
+					$v->update_meta_data( '_wgdp_includes_digital', $f['digital'] ? 'yes' : 'no' );
+					$v->update_meta_data( '_wgdp_requires_shipping', $f['digital'] ? 'no' : 'yes' );
+					$v->update_meta_data( '_wgdp_release_mode', 'inherit_from_product' );
+					$v->update_meta_data( '_wgdp_counts_toward_product_threshold', $f['counts'] ? 'yes' : 'no' );
+					if ( $f['digital'] && '' !== $settings['drive_account_id'] ) {
+						$v->update_meta_data( '_wgdp_account_id', $settings['drive_account_id'] );
+					}
+				}
+				$vid = $v->save();
+				if ( ! $vid ) {
+					throw new Exception( __( 'WooCommerce could not save a variation.', 'woo-video-rs-setup' ) );
+				}
+				$created[]                 = $vid;
+				$variations[ $f['label'] ] = $vid;
+			}
+			WC_Product_Variable::sync( $product_id );
+			wc_delete_product_transients( $product_id );
+
+			return array( 'product_id' => $product_id, 'variations' => $variations );
+		} catch ( Exception $e ) {
+			foreach ( array_reverse( $created ) as $id ) {
+				wp_delete_post( $id, true );
+			}
+			/* translators: %s: error message */
+			return new WP_Error( 'wvrs_wc', sprintf( __( 'WooCommerce: %s', 'woo-video-rs-setup' ), $e->getMessage() ) );
+		}
+	}
+
+	private static function add_history( $name, $product_id ) {
+		$history = get_option( self::HISTORY_OPTION, array() );
+		$history = is_array( $history ) ? $history : array();
+		array_unshift( $history, array( 'name' => $name, 'product_id' => (int) $product_id, 'time' => time(), 'user' => get_current_user_id() ) );
+		update_option( self::HISTORY_OPTION, array_slice( $history, 0, 20 ), false );
+	}
+}
