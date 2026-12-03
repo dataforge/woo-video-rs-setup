@@ -271,6 +271,28 @@ class WVRS_Creator {
 		return ctype_digit( $value ) ? (int) $value : false;
 	}
 
+	/**
+	 * Sort format labels by the order of the formats in the settings (case
+	 * ignored). Labels not in the settings follow, in their original order.
+	 *
+	 * @param string[] $labels   Labels.
+	 * @param array    $settings Settings.
+	 * @return string[]
+	 */
+	public static function order_labels( $labels, $settings ) {
+		$rank = array();
+		foreach ( array_values( $settings['formats'] ) as $i => $f ) {
+			$rank[ strtolower( $f['label'] ) ] = $i;
+		}
+		$keyed = array();
+		foreach ( array_values( $labels ) as $i => $label ) {
+			$r       = isset( $rank[ strtolower( $label ) ] ) ? $rank[ strtolower( $label ) ] : count( $rank );
+			$keyed[] = array( $r, $i, $label );
+		}
+		sort( $keyed ); // by rank, then original position: stable
+		return wp_list_pluck( $keyed, 2 );
+	}
+
 	/** Set a product's digital release gate (Woo GDrive Permission). */
 	private static function apply_release_gate( $product, $release_after ) {
 		if ( ! defined( 'WGDP_VERSION' ) || null === $release_after ) {
@@ -416,7 +438,9 @@ class WVRS_Creator {
 				}
 				// Merge into the options as they are now, in case they were edited meanwhile.
 				$attr = clone $attrs[ $key ];
-				$attr->set_options( array_values( array_unique( array_merge( $attr->get_options(), wp_list_pluck( wp_list_pluck( $items, 'format' ), 'label' ) ) ) ) );
+				// In the settings' format order (Digital Test, Digital, DVD, Blu-ray…);
+				// options not in the settings keep their place after those.
+				$attr->set_options( self::order_labels( array_values( array_unique( array_merge( $attr->get_options(), wp_list_pluck( wp_list_pluck( $items, 'format' ), 'label' ) ) ) ), $settings ) );
 				$attrs[ $key ] = $attr;
 				$product->set_attributes( $attrs );
 				if ( ! $published && ! $product->get_default_attributes() && in_array( $settings['default_format'], $attrs[ $key ]->get_options(), true ) ) {
@@ -451,6 +475,26 @@ class WVRS_Creator {
 				// The show itself is saved; only this follow-up failed.
 				/* translators: %s: error message */
 				$result['notes'][] = sprintf( __( 'Saved, but a follow-up step failed (%s). Check the show\'s options.', 'woo-video-rs-setup' ), $e->getMessage() );
+			}
+			try {
+				// Last, on its own: variations in the same order as the options
+				// (menu order 1, 2, …). Only variations whose order changes are saved.
+				$product   = wc_get_product( $pid );
+				$positions = array();
+				foreach ( $product->get_attributes()[ $key ]->get_options() as $i => $label ) {
+					$positions[ strtolower( $label ) ] = $i + 1;
+				}
+				foreach ( $product->get_children() as $child ) {
+					$variation = wc_get_product( $child );
+					$label     = $variation ? strtolower( (string) $variation->get_attribute( $key ) ) : '';
+					if ( isset( $positions[ $label ] ) && $positions[ $label ] !== $variation->get_menu_order() ) {
+						$variation->set_menu_order( $positions[ $label ] );
+						$variation->save();
+					}
+				}
+			} catch ( Throwable $e ) {
+				/* translators: %s: error message */
+				$result['notes'][] = sprintf( __( 'Saved, but the options could not be put in order (%s).', 'woo-video-rs-setup' ), $e->getMessage() );
 			}
 			// Recount sales under the new gate in the background (WGDP's own cron
 			// job): it scans orders and may release and grant access.
@@ -669,7 +713,7 @@ class WVRS_Creator {
 
 			$variations = array();
 			foreach ( $items as $i => $item ) {
-				$vid                                = self::make_variation( $product_id, $item, $i, $settings );
+				$vid                                = self::make_variation( $product_id, $item, $i + 1, $settings );
 				$created[]                          = $vid;
 				$variations[ $item['format']['label'] ] = $vid;
 			}
