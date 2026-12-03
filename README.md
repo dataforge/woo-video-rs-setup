@@ -15,7 +15,7 @@ You then add the image (and any Drive files) on the product page and publish it.
 
 **Products → Video Show Settings**:
 - **RepairShopr:** the API URL and this plugin's own API key. The key needs the Products List/Search, View and Create permissions, and is stored encrypted.
-- **WooCommerce product:** categories, the parent category for groups, shipping class and the description template.
+- **WooCommerce product:** categories, the parent category for groups, shipping class, package weight and size (default 1 lb, 9 × 11 × 3 in), and the description template.
 - **Formats:** each format's name, RepairShopr item suffix, price, cost, starting stock, whether it includes digital access, whether it ships, and whether it counts toward a goal. By default DVD and Blu-ray ship and include the digital version; Digital and Digital Test are digital only.
 - **Optional plugins:** the Drive account for digital formats (when Woo GDrive Permission is active) and preorder campaign defaults (when Woo Conditional Preorders is active).
 

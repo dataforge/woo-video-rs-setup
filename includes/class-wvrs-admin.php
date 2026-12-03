@@ -480,6 +480,13 @@ class WVRS_Admin {
 				<tr><th><label for="wvrs-ship"><?php esc_html_e( 'Shipping class', 'woo-video-rs-setup' ); ?></label></th><td>
 					<select id="wvrs-ship" name="wvrs[shipping_class_id]"><option value="0"><?php esc_html_e( '— none —', 'woo-video-rs-setup' ); ?></option>
 					<?php foreach ( $ship as $c ) : ?><option value="<?php echo (int) $c->term_id; ?>" <?php selected( (int) $s['shipping_class_id'], (int) $c->term_id ); ?>><?php echo esc_html( $c->name ); ?></option><?php endforeach; ?></select></td></tr>
+				<tr><th><label for="wvrs-weight"><?php esc_html_e( 'Package', 'woo-video-rs-setup' ); ?></label></th><td>
+					<?php /* translators: %s: weight unit */ printf( esc_html__( 'Weight (%s)', 'woo-video-rs-setup' ), esc_html( get_option( 'woocommerce_weight_unit' ) ) ); ?> <input type="text" id="wvrs-weight" class="small-text" name="wvrs[weight]" value="<?php echo esc_attr( $s['weight'] ); ?>">
+					&nbsp; <?php /* translators: %s: dimension unit */ printf( esc_html__( 'L × W × H (%s)', 'woo-video-rs-setup' ), esc_html( get_option( 'woocommerce_dimension_unit' ) ) ); ?>
+					<input type="text" class="small-text" name="wvrs[length]" value="<?php echo esc_attr( $s['length'] ); ?>" aria-label="<?php esc_attr_e( 'Length', 'woo-video-rs-setup' ); ?>"> ×
+					<input type="text" class="small-text" name="wvrs[width]" value="<?php echo esc_attr( $s['width'] ); ?>" aria-label="<?php esc_attr_e( 'Width', 'woo-video-rs-setup' ); ?>"> ×
+					<input type="text" class="small-text" name="wvrs[height]" value="<?php echo esc_attr( $s['height'] ); ?>" aria-label="<?php esc_attr_e( 'Height', 'woo-video-rs-setup' ); ?>">
+					<p class="description"><?php esc_html_e( 'Set on new shows for shipping; every format inherits it. Leave blank for none.', 'woo-video-rs-setup' ); ?></p></td></tr>
 				<?php if ( defined( 'WGDP_VERSION' ) ) : ?>
 				<tr><th><label for="wvrs-rel"><?php esc_html_e( 'Release digital after', 'woo-video-rs-setup' ); ?></label></th><td>
 					<input type="number" min="0" id="wvrs-rel" class="small-text" name="wvrs[release_after]" value="<?php echo (int) $s['release_after']; ?>"> <?php esc_html_e( 'total sales (0 = right away). The default for new shows.', 'woo-video-rs-setup' ); ?></td></tr>
@@ -514,6 +521,7 @@ class WVRS_Admin {
 					<td><?php if ( '' !== $f['label'] ) : ?><input type="radio" name="wvrs[default_format]" value="<?php echo esc_attr( $f['label'] ); ?>" <?php checked( $s['default_format'], $f['label'] ); ?>><?php endif; ?></td></tr>
 			<?php endforeach; ?>
 			</tbody></table>
+			<p><label><input type="radio" name="wvrs[default_format]" value="" <?php checked( '', $s['default_format'] ); ?>> <?php esc_html_e( 'No default choice: the customer picks a format.', 'woo-video-rs-setup' ); ?></label></p>
 
 			<?php if ( defined( 'WCPR_VERSION' ) ) : $c = $s['campaign']; ?>
 			<h2><?php esc_html_e( 'Preorder campaign defaults', 'woo-video-rs-setup' ); ?></h2>

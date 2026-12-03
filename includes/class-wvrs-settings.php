@@ -20,6 +20,11 @@ class WVRS_Settings {
 			'wc_category_ids'      => array(),
 			'group_parent_id'      => 0,
 			'shipping_class_id'    => 0,
+			// Package for shipping (store units), as on Anastasia - 2026: 1 lb, 9 x 11 x 3 in.
+			'weight'               => '1',
+			'length'               => '9',
+			'width'                => '11',
+			'height'               => '3',
 			'drive_account_id'     => '',
 			'description_template' => '{show} as performed by {group}[ on {date}][ at {venue}]',
 			'formats'              => array(
@@ -28,7 +33,7 @@ class WVRS_Settings {
 				array( 'label' => 'DVD', 'rs_suffix' => 'DVD', 'price' => '26.95', 'cost' => '2.10', 'stock' => 0, 'digital' => true, 'ships' => true, 'counts' => true ),
 				array( 'label' => 'Blu-ray', 'rs_suffix' => 'Blu-Ray', 'price' => '31.95', 'cost' => '2.90', 'stock' => 0, 'digital' => true, 'ships' => true, 'counts' => true ),
 			),
-			'default_format'       => 'Digital Test',
+			'default_format'       => '', // none: the customer picks a format
 			'release_after'        => 10,
 			'campaign'             => array(
 				'goal_quantity'     => 10,
@@ -112,6 +117,10 @@ class WVRS_Settings {
 			'wc_category_ids'      => array_values( array_filter( array_map( 'absint', isset( $in['wc_category_ids'] ) ? (array) $in['wc_category_ids'] : array() ) ) ),
 			'group_parent_id'      => absint( isset( $in['group_parent_id'] ) ? $in['group_parent_id'] : 0 ),
 			'shipping_class_id'    => absint( isset( $in['shipping_class_id'] ) ? $in['shipping_class_id'] : 0 ),
+			'weight'               => self::size( isset( $in['weight'] ) ? $in['weight'] : '' ),
+			'length'               => self::size( isset( $in['length'] ) ? $in['length'] : '' ),
+			'width'                => self::size( isset( $in['width'] ) ? $in['width'] : '' ),
+			'height'               => self::size( isset( $in['height'] ) ? $in['height'] : '' ),
 			// Not on the form while Woo GDrive Permission is inactive: keep the saved value.
 			'drive_account_id'     => array_key_exists( 'drive_account_id', $in ) ? sanitize_text_field( $in['drive_account_id'] ) : $current['drive_account_id'],
 			'description_template' => sanitize_textarea_field( isset( $in['description_template'] ) ? $in['description_template'] : $d['description_template'] ),
@@ -169,6 +178,12 @@ class WVRS_Settings {
 			'progress_alerts'   => sanitize_text_field( isset( $c['progress_alerts'] ) ? $c['progress_alerts'] : '' ),
 		);
 		return $out;
+	}
+
+	/** A positive weight/dimension as a string, '' when blank, zero or invalid (not set). */
+	public static function size( $value ) {
+		$value = wc_format_decimal( sanitize_text_field( (string) $value ) );
+		return ( '' === $value || ! is_numeric( $value ) || (float) $value <= 0 ) ? '' : $value;
 	}
 
 	/** A non-negative price/cost as a string, '0' when blank or invalid. */

@@ -614,6 +614,12 @@ class WVRS_Creator {
 			if ( $settings['shipping_class_id'] ) {
 				$product->set_shipping_class_id( (int) $settings['shipping_class_id'] );
 			}
+			// Package size and weight on the product; the options inherit them.
+			foreach ( array( 'weight', 'length', 'width', 'height' ) as $dim ) {
+				if ( '' !== (string) $settings[ $dim ] ) {
+					$product->{'set_' . $dim}( $settings[ $dim ] );
+				}
+			}
 
 			$labels = wp_list_pluck( wp_list_pluck( $items, 'format' ), 'label' );
 			$attr   = new WC_Product_Attribute();
