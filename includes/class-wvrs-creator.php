@@ -131,6 +131,9 @@ class WVRS_Creator {
 		if ( '' !== $date && '' === self::format_date( $date ) ) {
 			$result['errors'][] = __( 'The performance date is not a valid date.', 'woo-video-rs-setup' );
 		}
+		if ( false === self::release_after( $in, $settings ) ) {
+			$result['errors'][] = __( 'The digital release number must be a whole number (0 or more).', 'woo-video-rs-setup' );
+		}
 		$campaign_end = sanitize_text_field( isset( $in['campaign_end'] ) ? $in['campaign_end'] : '' );
 		if ( ! empty( $in['campaign'] ) && '' !== $campaign_end && '' === self::format_date( $campaign_end ) ) {
 			$result['errors'][] = __( 'The campaign end date is not a valid date.', 'woo-video-rs-setup' );
@@ -180,21 +183,8 @@ class WVRS_Creator {
 		$done = false;
 
 		try {
-			$items = array();
-			foreach ( $formats as $f ) {
-				$item = self::get_or_create_rs_item( $rs_names[ $f['label'] ], $f, $settings );
-				if ( is_wp_error( $item ) ) {
-					/* translators: 1: format, 2: error message */
-					$result['errors'][] = sprintf( __( '%1$s: %2$s', 'woo-video-rs-setup' ), $f['label'], $item->get_error_message() );
-					break;
-				}
-				$items[] = array_merge( $item, array( 'format' => $f ) );
-				$result['items'][] = array( 'label' => $f['label'], 'rs_id' => $item['id'], 'rs_name' => $rs_names[ $f['label'] ], 'reused' => $item['reused'], 'variation_id' => 0 );
-			}
+			$items = self::get_rs_items( $formats, $rs_names, $settings, $result );
 			if ( $result['errors'] ) {
-				if ( $items ) {
-					$result['notes'][] = __( 'The RepairShopr items listed below were made before the error. Submit the form again within an hour and they will be reused instead of duplicated.', 'woo-video-rs-setup' );
-				}
 				return $result;
 			}
 
@@ -236,6 +226,245 @@ class WVRS_Creator {
 				if ( $term && ! is_wp_error( $term ) && 0 === (int) $term->count ) {
 					wp_delete_term( $new_group, 'product_cat' );
 				}
+			}
+			self::release_lock( $lock );
+		}
+		return $result;
+	}
+
+	/**
+	 * Find or create the RS item for each format, recording each in $result['items'].
+	 * Stops at the first error (added to $result['errors']).
+	 *
+	 * @return array Items: id, reused, price, quantity, format.
+	 */
+	private static function get_rs_items( $formats, $rs_names, $settings, &$result ) {
+		$items = array();
+		foreach ( $formats as $f ) {
+			$item = self::get_or_create_rs_item( $rs_names[ $f['label'] ], $f, $settings );
+			if ( is_wp_error( $item ) ) {
+				/* translators: 1: format, 2: error message */
+				$result['errors'][] = sprintf( __( '%1$s: %2$s', 'woo-video-rs-setup' ), $f['label'], $item->get_error_message() );
+				if ( $items ) {
+					$result['notes'][] = __( 'The RepairShopr items listed below were made before the error. Submit the form again within an hour and they will be reused instead of duplicated.', 'woo-video-rs-setup' );
+				}
+				break;
+			}
+			$items[]           = array_merge( $item, array( 'format' => $f ) );
+			$result['items'][] = array( 'label' => $f['label'], 'rs_id' => $item['id'], 'rs_name' => $rs_names[ $f['label'] ], 'reused' => $item['reused'], 'variation_id' => 0 );
+		}
+		return $items;
+	}
+
+	/**
+	 * Release-gate input: '' leaves it unchanged, 0 releases digital access
+	 * immediately, N releases it after N counted sales (all formats that count).
+	 *
+	 * @return int|null|false False when not a whole number (never fail open to "release now").
+	 */
+	private static function release_after( $in, $settings, $blank_keeps = false ) {
+		$value = array_key_exists( 'release_after', $in ) ? trim( (string) $in['release_after'] ) : '';
+		if ( '' === $value ) {
+			// New show: the settings default. Existing show: leave its gate alone.
+			return $blank_keeps ? null : (int) $settings['release_after'];
+		}
+		return ctype_digit( $value ) ? (int) $value : false;
+	}
+
+	/** Set a product's digital release gate (Woo GDrive Permission). */
+	private static function apply_release_gate( $product, $release_after ) {
+		if ( ! defined( 'WGDP_VERSION' ) || null === $release_after ) {
+			return;
+		}
+		if ( $release_after > 0 ) {
+			$product->update_meta_data( '_wgdp_release_mode', 'min_sales_qty' );
+			$product->update_meta_data( '_wgdp_threshold_qty', $release_after );
+		} else {
+			$product->update_meta_data( '_wgdp_release_mode', 'immediate' );
+		}
+	}
+
+	/**
+	 * Create and save one linked variation.
+	 *
+	 * @return int Variation ID.
+	 * @throws Exception When WooCommerce rejects it (e.g. duplicate SKU).
+	 */
+	private static function make_variation( $product_id, $item, $menu_order, $settings, $status = 'publish' ) {
+		$f = $item['format'];
+		$v = new WC_Product_Variation();
+		$v->set_parent_id( $product_id );
+		$v->set_attributes( array( sanitize_title( self::ATTRIBUTE ) => $f['label'] ) );
+		$v->set_status( $status );
+		$v->set_menu_order( $menu_order );
+		$v->set_sku( (string) $item['id'] );
+		$v->set_regular_price( isset( $item['price'] ) ? $item['price'] : $f['price'] );
+		$v->set_manage_stock( true );
+		$v->set_stock_quantity( isset( $item['quantity'] ) ? $item['quantity'] : (int) $f['stock'] );
+		$v->set_backorders( 'notify' );
+		$v->update_meta_data( '_rs_product_id', (string) $item['id'] );
+		if ( defined( 'WCPR_VERSION' ) ) {
+			$v->update_meta_data( '_wcpr_counts_toward_goal', $f['counts'] ? 'yes' : 'no' );
+		}
+		if ( defined( 'WGDP_VERSION' ) ) {
+			$v->update_meta_data( '_wgdp_includes_digital', $f['digital'] ? 'yes' : 'no' );
+			$v->update_meta_data( '_wgdp_requires_shipping', ! empty( $f['ships'] ) ? 'yes' : 'no' );
+			// A digital format that doesn't count toward the gate (e.g. a free
+			// Digital Test) is released right away; the rest follow the product.
+			$v->update_meta_data( '_wgdp_release_mode', ( $f['digital'] && ! $f['counts'] ) ? 'immediate' : 'inherit_from_product' );
+			$v->update_meta_data( '_wgdp_counts_toward_product_threshold', $f['counts'] ? 'yes' : 'no' );
+			if ( $f['digital'] && '' !== $settings['drive_account_id'] ) {
+				$v->update_meta_data( '_wgdp_account_id', $settings['drive_account_id'] );
+			}
+		}
+		$vid = $v->save();
+		if ( ! $vid ) {
+			throw new Exception( __( 'WooCommerce could not save a variation.', 'woo-video-rs-setup' ) );
+		}
+		return $vid;
+	}
+
+	/**
+	 * Add formats to an existing show (a variable product with a Format option):
+	 * RS items as for a new show, then a linked variation for each. Optionally
+	 * sets the digital release gate.
+	 *
+	 * @param array $in product_id, formats (label => price), release_after ('' = leave as is).
+	 */
+	public static function add_formats( $in ) {
+		$result   = array( 'ok' => false, 'errors' => array(), 'notes' => array(), 'product_id' => 0, 'items' => array(), 'added' => true );
+		$settings = WVRS_Settings::get();
+		$pid      = absint( isset( $in['product_id'] ) ? $in['product_id'] : 0 );
+		$product  = $pid ? wc_get_product( $pid ) : false;
+		$key      = sanitize_title( self::ATTRIBUTE );
+		if ( ! $product || ! $product->is_type( 'variable' ) ) {
+			$result['errors'][] = __( 'Pick a show (a variable product).', 'woo-video-rs-setup' );
+			return $result;
+		}
+		$result['product_id'] = $pid;
+		$attrs = $product->get_attributes();
+		if ( ! isset( $attrs[ $key ] ) || $attrs[ $key ]->is_taxonomy() ) {
+			$result['errors'][] = __( 'This product has no Format option to add to.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		$have    = array_map( 'strtolower', $attrs[ $key ]->get_options() );
+		$formats = array();
+		foreach ( $settings['formats'] as $f ) {
+			if ( isset( $in['formats'][ $f['label'] ] ) && ! in_array( strtolower( $f['label'] ), $have, true ) ) {
+				$f['price'] = WVRS_Settings::decimal( $in['formats'][ $f['label'] ] );
+				$formats[]  = $f;
+			}
+		}
+		$release_after = self::release_after( $in, $settings, true );
+		if ( false === $release_after ) {
+			$result['errors'][] = __( 'The digital release number must be a whole number (0 or more), or blank to keep the current setting.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		if ( null !== $release_after && $release_after > 0 && 'yes' === get_post_meta( $pid, '_wcpr_enabled', true ) ) {
+			$result['errors'][] = __( 'This show runs a preorder campaign, whose goal already holds it back. Switch the campaign off before setting a sales gate.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		if ( ! $formats && null === $release_after ) {
+			$result['errors'][] = __( 'Nothing to do: the chosen formats are already on this show.', 'woo-video-rs-setup' );
+			return $result;
+		}
+
+		$name     = $product->get_name();
+		$rs_names = array();
+		foreach ( $formats as $f ) {
+			$rs_names[ $f['label'] ] = $name . ' - ' . $f['rs_suffix'];
+		}
+		if ( count( array_unique( array_map( array( __CLASS__, 'name_key' ), $rs_names ) ) ) !== count( $rs_names ) ) {
+			$result['errors'][] = __( 'Two formats would get the same RepairShopr item name. Give each a different item suffix in Video Show Settings.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		$lock = self::acquire_lock();
+		if ( ! $lock ) {
+			$result['errors'][] = __( 'Another show is being set up right now. Try again in a minute.', 'woo-video-rs-setup' );
+			return $result;
+		}
+		if ( function_exists( 'set_time_limit' ) ) {
+			@set_time_limit( 600 ); // phpcs:ignore WordPress.PHP.NoSilencedErrors -- up to 2 API calls (30s timeout) per format.
+		}
+		self::set_pending( $rs_names, HOUR_IN_SECONDS );
+		$done    = false;
+		$created = array();
+		try {
+			$items = self::get_rs_items( $formats, $rs_names, $settings, $result );
+			if ( $result['errors'] ) {
+				return $result;
+			}
+			try {
+				// Anything but a draft counts as live (checked now: the RS calls take time).
+				$published = ! in_array( get_post_status( $pid ), array( 'draft', 'pending', 'auto-draft' ), true );
+				$order     = 0;
+				foreach ( $product->get_children() as $child ) {
+					$order = max( $order, (int) get_post_field( 'menu_order', $child ) + 1 );
+				}
+				foreach ( $items as $i => $item ) {
+					// On a show that is already for sale, new options start disabled so
+					// nobody can buy them before their Drive files are added.
+					$vid       = self::make_variation( $pid, $item, $order + $i, $settings, $published ? 'private' : 'publish' );
+					$created[] = $vid;
+					$result['items'][ $i ]['variation_id'] = $vid;
+				}
+				$product = wc_get_product( $pid );
+				$attrs   = $product->get_attributes();
+				// A copy: WooCommerce does not notice an attribute object edited in place.
+				if ( ! isset( $attrs[ $key ] ) ) {
+					throw new Exception( __( 'The Format option was removed from the show meanwhile.', 'woo-video-rs-setup' ) );
+				}
+				// Merge into the options as they are now, in case they were edited meanwhile.
+				$attr = clone $attrs[ $key ];
+				$attr->set_options( array_values( array_unique( array_merge( $attr->get_options(), wp_list_pluck( wp_list_pluck( $items, 'format' ), 'label' ) ) ) ) );
+				$attrs[ $key ] = $attr;
+				$product->set_attributes( $attrs );
+				if ( ! $published && ! $product->get_default_attributes() && in_array( $settings['default_format'], $attrs[ $key ]->get_options(), true ) ) {
+					$product->set_default_attributes( array( $key => $settings['default_format'] ) );
+				}
+				self::apply_release_gate( $product, $release_after );
+				$product->save();
+			} catch ( Throwable $e ) {
+				foreach ( array_reverse( $created ) as $id ) {
+					wp_delete_post( $id, true );
+				}
+				/* translators: %s: error message */
+				$result['errors'][] = sprintf( __( 'WooCommerce: %s', 'woo-video-rs-setup' ), $e->getMessage() );
+				$result['notes'][]  = __( 'Nothing was changed in WooCommerce. The RepairShopr items below will be reused if you submit the form again within an hour.', 'woo-video-rs-setup' );
+				return $result;
+			}
+			try {
+				if ( null !== $release_after && defined( 'WGDP_VERSION' ) ) {
+					// Free formats that don't count (e.g. Digital Test) stay released
+					// right away, including ones set up before this plugin did that.
+					foreach ( $product->get_children() as $child ) {
+						if ( 'yes' === get_post_meta( $child, '_wgdp_includes_digital', true )
+							&& 'no' === get_post_meta( $child, '_wgdp_counts_toward_product_threshold', true )
+							&& in_array( get_post_meta( $child, '_wgdp_release_mode', true ), array( '', 'inherit_from_product' ), true ) ) {
+							update_post_meta( $child, '_wgdp_release_mode', 'immediate' );
+						}
+					}
+				}
+				WC_Product_Variable::sync( $pid );
+				wc_delete_product_transients( $pid );
+			} catch ( Throwable $e ) {
+				// The show itself is saved; only this follow-up failed.
+				/* translators: %s: error message */
+				$result['notes'][] = sprintf( __( 'Saved, but a follow-up step failed (%s). Check the show\'s options.', 'woo-video-rs-setup' ), $e->getMessage() );
+			}
+			// Recount sales under the new gate in the background (WGDP's own cron
+			// job): it scans orders and may release and grant access.
+			if ( null !== $release_after && defined( 'WGDP_VERSION' ) ) {
+				wp_schedule_single_event( time() + 5, 'wgdp_recalculate_sales_counters', array( $pid, 0 ) );
+			}
+			$result['ok']       = true;
+			$result['disabled'] = $published && ! empty( $created );
+			$result['gate']     = $release_after;
+			$result['released'] = '1' === get_post_meta( $pid, '_wgdp_is_released', true );
+			$done               = true;
+		} finally {
+			if ( $done ) {
+				self::set_pending( $rs_names, 2 * MINUTE_IN_SECONDS );
 			}
 			self::release_lock( $lock );
 		}
@@ -370,7 +599,6 @@ class WVRS_Creator {
 		$created = array();
 		try {
 			$wcpr = defined( 'WCPR_VERSION' );
-			$wgdp = defined( 'WGDP_VERSION' );
 
 			$product = new WC_Product_Variable();
 			$product->set_name( $name );
@@ -421,6 +649,12 @@ class WVRS_Creator {
 				}
 			}
 
+			// A preorder campaign's goal already holds the show back; a sales gate on
+			// top would hold digital access back again after customers have paid.
+			if ( ! ( $wcpr && ! empty( $in['campaign'] ) ) ) {
+				self::apply_release_gate( $product, self::release_after( $in, $settings ) );
+			}
+
 			$product_id = $product->save();
 			if ( ! $product_id ) {
 				throw new Exception( __( 'WooCommerce could not save the product.', 'woo-video-rs-setup' ) );
@@ -429,36 +663,9 @@ class WVRS_Creator {
 
 			$variations = array();
 			foreach ( $items as $i => $item ) {
-				$f = $item['format'];
-				$v = new WC_Product_Variation();
-				$v->set_parent_id( $product_id );
-				$v->set_attributes( array( $key => $f['label'] ) );
-				$v->set_status( 'publish' );
-				$v->set_menu_order( $i );
-				$v->set_sku( (string) $item['id'] );
-				$v->set_regular_price( isset( $item['price'] ) ? $item['price'] : $f['price'] );
-				$v->set_manage_stock( true );
-				$v->set_stock_quantity( isset( $item['quantity'] ) ? $item['quantity'] : (int) $f['stock'] );
-				$v->set_backorders( 'notify' );
-				$v->update_meta_data( '_rs_product_id', (string) $item['id'] );
-				if ( $wcpr ) {
-					$v->update_meta_data( '_wcpr_counts_toward_goal', $f['counts'] ? 'yes' : 'no' );
-				}
-				if ( $wgdp ) {
-					$v->update_meta_data( '_wgdp_includes_digital', $f['digital'] ? 'yes' : 'no' );
-					$v->update_meta_data( '_wgdp_requires_shipping', $f['digital'] ? 'no' : 'yes' );
-					$v->update_meta_data( '_wgdp_release_mode', 'inherit_from_product' );
-					$v->update_meta_data( '_wgdp_counts_toward_product_threshold', $f['counts'] ? 'yes' : 'no' );
-					if ( $f['digital'] && '' !== $settings['drive_account_id'] ) {
-						$v->update_meta_data( '_wgdp_account_id', $settings['drive_account_id'] );
-					}
-				}
-				$vid = $v->save();
-				if ( ! $vid ) {
-					throw new Exception( __( 'WooCommerce could not save a variation.', 'woo-video-rs-setup' ) );
-				}
-				$created[]                 = $vid;
-				$variations[ $f['label'] ] = $vid;
+				$vid                                = self::make_variation( $product_id, $item, $i, $settings );
+				$created[]                          = $vid;
+				$variations[ $item['format']['label'] ] = $vid;
 			}
 			WC_Product_Variable::sync( $product_id );
 			wc_delete_product_transients( $product_id );

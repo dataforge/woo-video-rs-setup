@@ -23,12 +23,13 @@ class WVRS_Settings {
 			'drive_account_id'     => '',
 			'description_template' => '{show} as performed by {group}[ on {date}][ at {venue}]',
 			'formats'              => array(
-				array( 'label' => 'Digital Test', 'rs_suffix' => 'Digital Test', 'price' => '0', 'cost' => '0', 'stock' => 999, 'digital' => true, 'counts' => false ),
-				array( 'label' => 'Digital', 'rs_suffix' => 'Digital', 'price' => '20', 'cost' => '0', 'stock' => 999, 'digital' => true, 'counts' => true ),
-				array( 'label' => 'DVD', 'rs_suffix' => 'DVD', 'price' => '26.95', 'cost' => '2.10', 'stock' => 0, 'digital' => false, 'counts' => true ),
-				array( 'label' => 'Blu-ray', 'rs_suffix' => 'Blu-Ray', 'price' => '31.95', 'cost' => '2.90', 'stock' => 0, 'digital' => false, 'counts' => true ),
+				array( 'label' => 'Digital Test', 'rs_suffix' => 'Digital Test', 'price' => '0', 'cost' => '0', 'stock' => 999, 'digital' => true, 'ships' => false, 'counts' => false ),
+				array( 'label' => 'Digital', 'rs_suffix' => 'Digital', 'price' => '20', 'cost' => '0', 'stock' => 999, 'digital' => true, 'ships' => false, 'counts' => true ),
+				array( 'label' => 'DVD', 'rs_suffix' => 'DVD', 'price' => '26.95', 'cost' => '2.10', 'stock' => 0, 'digital' => true, 'ships' => true, 'counts' => true ),
+				array( 'label' => 'Blu-ray', 'rs_suffix' => 'Blu-Ray', 'price' => '31.95', 'cost' => '2.90', 'stock' => 0, 'digital' => true, 'ships' => true, 'counts' => true ),
 			),
 			'default_format'       => 'Digital Test',
+			'release_after'        => 10,
 			'campaign'             => array(
 				'goal_quantity'     => 10,
 				'unit_label'        => 'video orders',
@@ -49,6 +50,12 @@ class WVRS_Settings {
 		$settings['campaign'] = array_merge( $defaults['campaign'], isset( $saved['campaign'] ) && is_array( $saved['campaign'] ) ? $saved['campaign'] : array() );
 		if ( ! is_array( $settings['formats'] ) ) {
 			$settings['formats'] = $defaults['formats'];
+		}
+		foreach ( $settings['formats'] as $i => $f ) {
+			// Saved before 'ships' existed: digital formats didn't ship, others did.
+			if ( ! isset( $f['ships'] ) ) {
+				$settings['formats'][ $i ]['ships'] = empty( $f['digital'] );
+			}
 		}
 		return $settings;
 	}
@@ -110,6 +117,8 @@ class WVRS_Settings {
 			'description_template' => sanitize_textarea_field( isset( $in['description_template'] ) ? $in['description_template'] : $d['description_template'] ),
 			'formats'              => array(),
 			'default_format'       => '',
+			// Blank or invalid keeps the current default (never fall back to "release now").
+			'release_after'        => ( array_key_exists( 'release_after', $in ) && ctype_digit( trim( (string) $in['release_after'] ) ) ) ? (int) $in['release_after'] : $current['release_after'],
 			'campaign'             => array(),
 		);
 
@@ -134,6 +143,7 @@ class WVRS_Settings {
 				'cost'      => self::decimal( isset( $row['cost'] ) ? $row['cost'] : '' ),
 				'stock'     => max( 0, (int) ( isset( $row['stock'] ) ? $row['stock'] : 0 ) ),
 				'digital'   => ! empty( $row['digital'] ),
+				'ships'     => ! empty( $row['ships'] ),
 				'counts'    => ! empty( $row['counts'] ),
 			);
 		}

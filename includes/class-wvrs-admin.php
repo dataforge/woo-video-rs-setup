@@ -15,6 +15,7 @@ class WVRS_Admin {
 	public static function init() {
 		add_action( 'admin_menu', array( __CLASS__, 'menu' ) );
 		add_action( 'admin_post_wvrs_create', array( __CLASS__, 'handle_create' ) );
+		add_action( 'admin_post_wvrs_add_formats', array( __CLASS__, 'handle_add_formats' ) );
 		add_action( 'admin_post_wvrs_save_settings', array( __CLASS__, 'handle_settings' ) );
 		add_action( 'admin_post_wvrs_test_connection', array( __CLASS__, 'handle_test' ) );
 	}
@@ -53,6 +54,9 @@ class WVRS_Admin {
 			'goal_quantity' => isset( $post['goal_quantity'] ) ? $post['goal_quantity'] : '',
 			'campaign_end'  => isset( $post['campaign_end'] ) ? $post['campaign_end'] : '',
 		);
+		if ( isset( $post['release_after'] ) ) {
+			$in['release_after'] = $post['release_after'];
+		}
 		$include = isset( $post['include'] ) ? (array) $post['include'] : array();
 		$prices  = isset( $post['price'] ) ? (array) $post['price'] : array();
 		foreach ( $include as $label ) {
@@ -67,6 +71,54 @@ class WVRS_Admin {
 		set_transient( self::result_key(), $result, HOUR_IN_SECONDS );
 		wp_safe_redirect( self::page_url( self::PAGE, array( 'done' => 1 ) ) );
 		exit;
+	}
+
+	public static function handle_add_formats() {
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'You are not allowed to do this.', 'woo-video-rs-setup' ) );
+		}
+		check_admin_referer( 'wvrs_add_formats' );
+		$post = wp_unslash( $_POST );
+		$in   = array(
+			'product_id'    => isset( $post['product_id'] ) ? $post['product_id'] : 0,
+			'formats'       => array(),
+			'release_after' => isset( $post['release_after'] ) ? $post['release_after'] : '',
+		);
+		$prices = isset( $post['price'] ) ? (array) $post['price'] : array();
+		foreach ( isset( $post['include'] ) ? (array) $post['include'] : array() as $label ) {
+			$in['formats'][ (string) $label ] = isset( $prices[ $label ] ) ? $prices[ $label ] : '';
+		}
+		set_transient( self::result_key(), WVRS_Creator::add_formats( $in ), HOUR_IN_SECONDS );
+		wp_safe_redirect( self::page_url( self::PAGE, array( 'done' => 1 ) ) );
+		exit;
+	}
+
+	/** Shows: variable products in the show categories with a custom Format option used for variations, newest first. */
+	private static function existing_shows() {
+		$settings = WVRS_Settings::get();
+		$args     = array( 'type' => 'variable', 'limit' => 300, 'status' => array( 'publish', 'draft', 'private', 'pending' ), 'orderby' => 'date', 'order' => 'DESC', 'return' => 'ids' );
+		$slugs    = array();
+		foreach ( (array) $settings['wc_category_ids'] as $term_id ) {
+			$term = get_term( (int) $term_id, 'product_cat' );
+			if ( $term && ! is_wp_error( $term ) ) {
+				$slugs[] = $term->slug;
+			}
+		}
+		if ( $slugs ) {
+			$args['category'] = $slugs;
+		}
+		$out = array();
+		$ids = wc_get_products( $args );
+		_prime_post_caches( $ids, false, true );
+		foreach ( $ids as $id ) {
+			$p     = wc_get_product( $id );
+			$attrs = $p ? $p->get_attributes() : array();
+			$key   = sanitize_title( WVRS_Creator::ATTRIBUTE );
+			if ( isset( $attrs[ $key ] ) && ! $attrs[ $key ]->is_taxonomy() && $attrs[ $key ]->get_variation() ) {
+				$out[ $id ] = array( 'name' => $p->get_name(), 'formats' => $attrs[ $key ]->get_options() );
+			}
+		}
+		return $out;
 	}
 
 	public static function render_form() {
@@ -133,13 +185,18 @@ class WVRS_Admin {
 						$price = ( is_array( $chosen ) && isset( $chosen[ $f['label'] ] ) ) ? $chosen[ $f['label'] ] : $f['price'];
 						?>
 						<tr><td><input type="checkbox" name="include[]" value="<?php echo esc_attr( $f['label'] ); ?>" <?php checked( $on ); ?>></td>
-							<td><?php echo esc_html( $f['label'] ); ?><?php echo $f['digital'] ? ' <span class="description">(' . esc_html__( 'digital', 'woo-video-rs-setup' ) . ')</span>' : ''; ?></td>
+							<td><?php echo esc_html( $f['label'] ); ?><?php echo $f['digital'] ? ' <span class="description">(' . esc_html( ! empty( $f['ships'] ) ? __( '+ digital', 'woo-video-rs-setup' ) : __( 'digital only', 'woo-video-rs-setup' ) ) . ')</span>' : ''; ?></td>
 							<td class="wvrs-rs-name" data-suffix="<?php echo esc_attr( $f['rs_suffix'] ); ?>"></td>
 							<td>$<input type="text" name="price[<?php echo esc_attr( $f['label'] ); ?>]" value="<?php echo esc_attr( $price ); ?>" class="small-text"></td>
 							<td><?php echo (int) $f['stock']; ?></td></tr>
 					<?php endforeach; ?>
 					</tbody></table>
 					<p class="description"><?php esc_html_e( 'An existing RepairShopr item with exactly that name is reused (with its own price and stock) instead of creating a duplicate.', 'woo-video-rs-setup' ); ?></p></td></tr>
+				<?php if ( defined( 'WGDP_VERSION' ) ) : ?>
+				<tr><th><label for="wvrs-release"><?php esc_html_e( 'Digital release', 'woo-video-rs-setup' ); ?></label></th>
+					<td><?php esc_html_e( 'Release digital access after', 'woo-video-rs-setup' ); ?> <input type="number" min="0" id="wvrs-release" name="release_after" class="small-text" value="<?php echo esc_attr( $val( 'release_after', $settings['release_after'] ) ); ?>"> <?php esc_html_e( 'total sales', 'woo-video-rs-setup' ); ?>
+					<p class="description"><?php esc_html_e( 'Sales of every format that counts toward the goal (DVD and Blu-ray included) add up. 0 releases it right away; blank uses the default. Formats that don\'t count, like Digital Test, are always released right away. Not used when a preorder campaign is on (its goal holds the show instead).', 'woo-video-rs-setup' ); ?></p></td></tr>
+				<?php endif; ?>
 				<?php if ( $wcpr ) : ?>
 				<tr><th><?php esc_html_e( 'Preorder campaign', 'woo-video-rs-setup' ); ?></th>
 					<td><label><input type="checkbox" name="campaign" value="1" <?php checked( (bool) $val( 'campaign', false ) ); ?>> <?php esc_html_e( 'Run a preorder campaign for this show', 'woo-video-rs-setup' ); ?></label><br>
@@ -150,6 +207,7 @@ class WVRS_Admin {
 			</table>
 			<?php submit_button( __( 'Create in RepairShopr and WooCommerce', 'woo-video-rs-setup' ) ); ?>
 		</form>
+		<?php self::render_add_formats( $settings ); ?>
 		<?php self::render_history(); ?>
 		<script>
 		( function () {
@@ -179,12 +237,18 @@ class WVRS_Admin {
 					desc.value = render( { show: name, group: g, date: fmtDate( $( 'wvrs-date' ).value ), venue: $( 'wvrs-venue' ).value.trim() } );
 				}
 			}
+			var addForm = $( 'wvrs-add-form' );
+			if ( addForm ) {
+				addForm.addEventListener( 'submit', function () {
+					var b = this.querySelector( '[type=submit]' ); if ( b ) { setTimeout( function () { b.disabled = true; }, 0 ); }
+				} );
+			}
 			$( 'wvrs-form' ).addEventListener( 'submit', function () {
 				var b = this.querySelector( '[type=submit]' ); if ( b ) { setTimeout( function () { b.disabled = true; b.value = <?php echo wp_json_encode( __( 'Working… (this can take a minute)', 'woo-video-rs-setup' ), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ); ?>; }, 0 ); }
 			} );
 			// Back button: the browser may restore the page with the button still disabled.
 			window.addEventListener( 'pageshow', function () {
-				var b = $( 'wvrs-form' ).querySelector( '[type=submit]' ); if ( b && b.disabled ) { b.disabled = false; b.value = b.defaultValue; }
+				document.querySelectorAll( '#wvrs-form [type=submit], #wvrs-add-form [type=submit]' ).forEach( function ( b ) { if ( b.disabled ) { b.disabled = false; b.value = b.defaultValue; } } );
 			} );
 			[ 'wvrs-show', 'wvrs-year', 'wvrs-group', 'wvrs-new-group', 'wvrs-date', 'wvrs-venue' ].forEach( function ( id ) {
 				$( id ).addEventListener( 'input', update ); $( id ).addEventListener( 'change', update );
@@ -196,10 +260,60 @@ class WVRS_Admin {
 		<?php
 	}
 
+	private static function render_add_formats( $settings ) {
+		$shows = self::existing_shows();
+		if ( ! $shows ) {
+			return;
+		}
+		?>
+		<hr><h2><?php esc_html_e( 'Add formats to an existing show', 'woo-video-rs-setup' ); ?></h2>
+		<p class="description"><?php esc_html_e( 'Creates the missing RepairShopr items and options (formats the show already has are skipped), and can set the digital release gate.', 'woo-video-rs-setup' ); ?></p>
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" id="wvrs-add-form">
+			<input type="hidden" name="action" value="wvrs_add_formats">
+			<?php wp_nonce_field( 'wvrs_add_formats' ); ?>
+			<table class="form-table" role="presentation">
+				<tr><th><label for="wvrs-add-show"><?php esc_html_e( 'Show', 'woo-video-rs-setup' ); ?></label></th>
+					<td><select id="wvrs-add-show" name="product_id" required><option value=""><?php esc_html_e( '— choose —', 'woo-video-rs-setup' ); ?></option>
+					<?php foreach ( $shows as $id => $show ) : ?>
+						<option value="<?php echo (int) $id; ?>"><?php echo esc_html( $show['name'] . ' (' . implode( ', ', $show['formats'] ) . ')' ); ?></option>
+					<?php endforeach; ?></select></td></tr>
+				<tr><th><?php esc_html_e( 'Formats to add', 'woo-video-rs-setup' ); ?></th><td>
+					<?php foreach ( $settings['formats'] as $f ) : ?>
+						<label style="display:inline-block;min-width:14em"><input type="checkbox" name="include[]" value="<?php echo esc_attr( $f['label'] ); ?>" <?php checked( $f['digital'] && empty( $f['ships'] ) ); ?>> <?php echo esc_html( $f['label'] ); ?></label>
+						$<input type="text" class="small-text" name="price[<?php echo esc_attr( $f['label'] ); ?>]" value="<?php echo esc_attr( $f['price'] ); ?>"><br>
+					<?php endforeach; ?></td></tr>
+				<?php if ( defined( 'WGDP_VERSION' ) ) : ?>
+				<tr><th><label for="wvrs-add-release"><?php esc_html_e( 'Digital release', 'woo-video-rs-setup' ); ?></label></th>
+					<td><?php esc_html_e( 'Release digital access after', 'woo-video-rs-setup' ); ?> <input type="number" min="0" id="wvrs-add-release" name="release_after" class="small-text" value="" placeholder="<?php echo esc_attr( $settings['release_after'] ); ?>"> <?php esc_html_e( 'total sales', 'woo-video-rs-setup' ); ?>
+					<p class="description"><?php esc_html_e( 'Blank keeps the show\'s current setting. 0 releases it right away.', 'woo-video-rs-setup' ); ?></p></td></tr>
+				<?php endif; ?>
+			</table>
+			<?php submit_button( __( 'Add to show', 'woo-video-rs-setup' ), 'secondary' ); ?>
+		</form>
+		<?php
+	}
+
 	private static function render_result( $result ) {
 		$class = $result['ok'] ? 'notice-success' : 'notice-error';
 		echo '<div class="notice ' . esc_attr( $class ) . '">';
-		if ( $result['ok'] ) {
+		if ( $result['ok'] && ! empty( $result['added'] ) ) {
+			echo '<p><strong>' . wp_kses_post( sprintf(
+				/* translators: %s: edit link */
+				__( 'Show updated: %s', 'woo-video-rs-setup' ),
+				'<a href="' . esc_url( get_edit_post_link( $result['product_id'], 'raw' ) ) . '">' . esc_html( get_the_title( $result['product_id'] ) ) . '</a>'
+			) ) . '</strong></p>';
+			if ( ! empty( $result['items'] ) ) {
+				echo '<p>' . esc_html__( 'Next: add the Drive files to the new digital options on the product page.', 'woo-video-rs-setup' ) . '</p>';
+			}
+			if ( ! empty( $result['disabled'] ) ) {
+				echo '<p><strong>' . esc_html__( 'The show is already for sale, so the new options were added disabled. Tick "Enabled" on each one once its Drive files are in.', 'woo-video-rs-setup' ) . '</strong></p>';
+			}
+			if ( isset( $result['gate'] ) && $result['gate'] > 0 && ! empty( $result['released'] ) ) {
+				echo '<p>' . esc_html__( 'This show\'s digital version was already released, so the new number does not lock it again.', 'woo-video-rs-setup' ) . '</p>';
+			} elseif ( isset( $result['gate'] ) && null !== $result['gate'] ) {
+				echo '<p>' . esc_html( $result['gate'] > 0 ? sprintf( /* translators: %d: sales */ __( 'Digital access is now released after %d total sales.', 'woo-video-rs-setup' ), $result['gate'] ) : __( 'Digital access is now released right away.', 'woo-video-rs-setup' ) ) . '</p>';
+			}
+		} elseif ( $result['ok'] ) {
 			echo '<p><strong>' . wp_kses_post( sprintf(
 				/* translators: %s: edit link */
 				__( 'Show created as a draft: %s', 'woo-video-rs-setup' ),
@@ -213,7 +327,7 @@ class WVRS_Admin {
 		foreach ( $result['notes'] as $n ) {
 			echo '<p>' . esc_html( $n ) . '</p>';
 		}
-		if ( ! $result['ok'] && ! empty( $result['product_id'] ) ) {
+		if ( ! $result['ok'] && ! empty( $result['product_id'] ) && empty( $result['added'] ) ) {
 			echo '<p><a href="' . esc_url( get_edit_post_link( $result['product_id'], 'raw' ) ) . '">' . esc_html__( 'Open the existing product', 'woo-video-rs-setup' ) . '</a></p>';
 		}
 		if ( $result['items'] ) {
@@ -366,6 +480,10 @@ class WVRS_Admin {
 				<tr><th><label for="wvrs-ship"><?php esc_html_e( 'Shipping class', 'woo-video-rs-setup' ); ?></label></th><td>
 					<select id="wvrs-ship" name="wvrs[shipping_class_id]"><option value="0"><?php esc_html_e( '— none —', 'woo-video-rs-setup' ); ?></option>
 					<?php foreach ( $ship as $c ) : ?><option value="<?php echo (int) $c->term_id; ?>" <?php selected( (int) $s['shipping_class_id'], (int) $c->term_id ); ?>><?php echo esc_html( $c->name ); ?></option><?php endforeach; ?></select></td></tr>
+				<?php if ( defined( 'WGDP_VERSION' ) ) : ?>
+				<tr><th><label for="wvrs-rel"><?php esc_html_e( 'Release digital after', 'woo-video-rs-setup' ); ?></label></th><td>
+					<input type="number" min="0" id="wvrs-rel" class="small-text" name="wvrs[release_after]" value="<?php echo (int) $s['release_after']; ?>"> <?php esc_html_e( 'total sales (0 = right away). The default for new shows.', 'woo-video-rs-setup' ); ?></td></tr>
+				<?php endif; ?>
 				<tr><th><label for="wvrs-tpl"><?php esc_html_e( 'Description', 'woo-video-rs-setup' ); ?></label></th><td>
 					<textarea id="wvrs-tpl" name="wvrs[description_template]" rows="3" class="large-text"><?php echo esc_textarea( $s['description_template'] ); ?></textarea>
 					<p class="description"><?php esc_html_e( 'Fields: {show} {group} {date} {venue}. A part in [brackets] is left out when a field in it is blank.', 'woo-video-rs-setup' ); ?></p></td></tr>
@@ -379,9 +497,9 @@ class WVRS_Admin {
 			<h2><?php esc_html_e( 'Formats', 'woo-video-rs-setup' ); ?></h2>
 			<p class="description"><?php esc_html_e( 'Each becomes a RepairShopr item named "Show - Year - Item suffix" and a variation. Clear a row\'s format to remove it.', 'woo-video-rs-setup' ); ?></p>
 			<table class="widefat striped" style="max-width:1000px"><thead><tr>
-				<th><?php esc_html_e( 'Format (option name)', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'RepairShopr item suffix', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Price', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Cost', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Starting stock', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Digital (no shipping)', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Counts toward goal', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Default choice', 'woo-video-rs-setup' ); ?></th></tr></thead><tbody>
+				<th><?php esc_html_e( 'Format (option name)', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'RepairShopr item suffix', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Price', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Cost', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Starting stock', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Includes digital', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Ships', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Counts toward goal', 'woo-video-rs-setup' ); ?></th><th><?php esc_html_e( 'Default choice', 'woo-video-rs-setup' ); ?></th></tr></thead><tbody>
 			<?php
-			$rows = array_pad( $s['formats'], WVRS_Settings::MAX_FORMATS, array( 'label' => '', 'rs_suffix' => '', 'price' => '', 'cost' => '', 'stock' => 0, 'digital' => false, 'counts' => true ) );
+			$rows = array_pad( $s['formats'], WVRS_Settings::MAX_FORMATS, array( 'label' => '', 'rs_suffix' => '', 'price' => '', 'cost' => '', 'stock' => 0, 'digital' => false, 'ships' => true, 'counts' => true ) );
 			foreach ( $rows as $i => $f ) :
 				$n = 'wvrs[formats][' . $i . ']';
 				?>
@@ -391,6 +509,7 @@ class WVRS_Admin {
 					<td><input type="text" class="small-text" name="<?php echo esc_attr( $n ); ?>[cost]" value="<?php echo esc_attr( $f['cost'] ); ?>"></td>
 					<td><input type="number" min="0" class="small-text" name="<?php echo esc_attr( $n ); ?>[stock]" value="<?php echo (int) $f['stock']; ?>"></td>
 					<td><input type="checkbox" name="<?php echo esc_attr( $n ); ?>[digital]" value="1" <?php checked( ! empty( $f['digital'] ) ); ?>></td>
+					<td><input type="checkbox" name="<?php echo esc_attr( $n ); ?>[ships]" value="1" <?php checked( ! empty( $f['ships'] ) ); ?>></td>
 					<td><input type="checkbox" name="<?php echo esc_attr( $n ); ?>[counts]" value="1" <?php checked( ! empty( $f['counts'] ) ); ?>></td>
 					<td><?php if ( '' !== $f['label'] ) : ?><input type="radio" name="wvrs[default_format]" value="<?php echo esc_attr( $f['label'] ); ?>" <?php checked( $s['default_format'], $f['label'] ); ?>><?php endif; ?></td></tr>
 			<?php endforeach; ?>
